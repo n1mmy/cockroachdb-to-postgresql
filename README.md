@@ -1,5 +1,7 @@
 # CockroachDB to PostgreSQL Migration Tool
 
+> **Note:** This tool is vibe coded. It works well enough for me in a couple of use cases, however it is only lightly tested. Use at your own risk.
+
 A robust Python script to migrate all data and schema from CockroachDB to PostgreSQL with parallel processing, comprehensive error handling, and progress tracking.
 
 ## Features
