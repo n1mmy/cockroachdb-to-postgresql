@@ -351,6 +351,7 @@ class DatabaseMigrator:
                     insert_sql = f'''
                         INSERT INTO "{table_name}" ({column_list})
                         VALUES ({placeholders})
+                        ON CONFLICT DO NOTHING
                     '''
                     # Process batch data to serialize dictionaries to JSON
                     processed_batch = [self._serialize_row_data(row) for row in batch]
