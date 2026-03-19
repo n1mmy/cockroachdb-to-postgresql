@@ -41,6 +41,27 @@ class DatabaseMigrator:
                 env_key = f"{db.upper()}_URI"
                 if os.getenv(env_key):
                     config[db]['uri'] = os.getenv(env_key)
+            
+            # Override migration settings with MIGRATION_ environment variables
+            migration_env_vars = {
+                'MIGRATION_BATCH_SIZE': ('batch_size', int),
+                'MIGRATION_PARALLEL_TABLES': ('parallel_tables', int),
+                'MIGRATION_CREATE_SCHEMA': ('create_schema', lambda x: x.lower() in ('true', '1', 'yes')),
+                'MIGRATION_DROP_EXISTING': ('drop_existing', lambda x: x.lower() in ('true', '1', 'yes')),
+                'MIGRATION_LOG_LEVEL': ('log_level', str),
+                'MIGRATION_EXCLUDE_TABLES': ('exclude_tables', lambda x: [t.strip() for t in x.split(',') if t.strip()]),
+                'MIGRATION_INCLUDE_TABLES': ('include_tables', lambda x: [t.strip() for t in x.split(',') if t.strip()]),
+                'MIGRATION_IGNORE_INDEXES': ('ignore_indexes', lambda x: x.lower() in ('true', '1', 'yes')),
+                'MIGRATION_MIGRATE_DATA': ('migrate_data', lambda x: x.lower() in ('true', '1', 'yes'))
+            }
+            
+            for env_var, (config_key, converter) in migration_env_vars.items():
+                env_value = os.getenv(env_var)
+                if env_value is not None:
+                    try:
+                        config['migration'][config_key] = converter(env_value)
+                    except (ValueError, TypeError) as e:
+                        print(f"{Fore.YELLOW}Warning: Invalid value for {env_var}: {env_value}. Using default. Error: {e}{Style.RESET_ALL}")
                         
             return config
         except FileNotFoundError:
