@@ -1,0 +1,14 @@
+cockroachdb:
+  uri: "postgresql://root:@localhost:26257/defaultdb?sslmode=require"
+
+postgresql:
+  uri: "postgresql://postgres:@localhost:5432/migrated_db?sslmode=require"
+
+migration:
+  batch_size: 1000
+  parallel_tables: 4
+  create_schema: true
+  drop_existing: false
+  exclude_tables: []
+  include_tables: []  # if empty, migrates all tables
+  log_level: "INFO"

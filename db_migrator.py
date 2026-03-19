@@ -1,0 +1,542 @@
+#!/usr/bin/env python3
+"""
+CockroachDB to PostgreSQL Migration Script
+"""
+import os
+import sys
+import yaml
+import logging
+import psycopg2
+import psycopg2.extras
+import argparse
+from typing import Dict, List, Tuple, Any, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dotenv import load_dotenv
+from colorama import init, Fore, Style
+import time
+
+# Initialize colorama for cross-platform colored output
+init()
+
+class DatabaseMigrator:
+    """Main class for handling database migration from CockroachDB to PostgreSQL"""
+    
+    def __init__(self, config_path: str = "config.yaml"):
+        """Initialize the migrator with configuration"""
+        self.config = self._load_config(config_path)
+        self._setup_logging()
+        self.crdb_conn = None
+        self.pg_conn = None
+        self.dry_run_mode = False
+        
+    def _load_config(self, config_path: str) -> Dict:
+        """Load configuration from YAML file"""
+        try:
+            with open(config_path, 'r') as f:
+                config = yaml.safe_load(f)
+            
+            # Override with environment variables if present
+            for db in ['cockroachdb', 'postgresql']:
+                env_key = f"{db.upper()}_URI"
+                if os.getenv(env_key):
+                    config[db]['uri'] = os.getenv(env_key)
+                        
+            return config
+        except FileNotFoundError:
+            print(f"{Fore.RED}Error: Configuration file {config_path} not found{Style.RESET_ALL}")
+            sys.exit(1)
+        except yaml.YAMLError as e:
+            print(f"{Fore.RED}Error parsing configuration file: {e}{Style.RESET_ALL}")
+            sys.exit(1)
+    
+    def _setup_logging(self):
+        """Setup logging configuration"""
+        log_level = getattr(logging, self.config['migration']['log_level'].upper())
+        logging.basicConfig(
+            level=log_level,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[
+                logging.FileHandler('migration.log'),
+                logging.StreamHandler()
+            ]
+        )
+        self.logger = logging.getLogger(__name__)
+    
+    def connect_databases(self):
+        """Establish connections to both databases"""
+        try:
+            # Connect to CockroachDB
+            crdb_uri = self.config['cockroachdb']['uri']
+            self.crdb_conn = psycopg2.connect(
+                crdb_uri,
+                application_name='db_migrator'
+            )
+            self.logger.info(f"{Fore.GREEN}✓ Connected to CockroachDB{Style.RESET_ALL}")
+            
+            # Connect to PostgreSQL
+            pg_uri = self.config['postgresql']['uri']
+            self.pg_conn = psycopg2.connect(
+                pg_uri,
+                application_name='db_migrator'
+            )
+            self.pg_conn.autocommit = True
+            self.logger.info(f"{Fore.GREEN}✓ Connected to PostgreSQL{Style.RESET_ALL}")
+            
+        except psycopg2.Error as e:
+            self.logger.error(f"{Fore.RED}Database connection error: {e}{Style.RESET_ALL}")
+            sys.exit(1)
+    
+    def get_table_list(self) -> List[str]:
+        """Get list of tables to migrate from CockroachDB"""
+        with self.crdb_conn.cursor() as cursor:
+            cursor.execute("""
+                SELECT table_name 
+                FROM information_schema.tables 
+                WHERE table_schema = 'public' 
+                AND table_type = 'BASE TABLE'
+                ORDER BY table_name
+            """)
+            all_tables = [row[0] for row in cursor.fetchall()]
+        
+        # Filter tables based on configuration
+        include_tables = self.config['migration'].get('include_tables', [])
+        exclude_tables = self.config['migration'].get('exclude_tables', [])
+        
+        if include_tables:
+            tables = [t for t in all_tables if t in include_tables]
+        else:
+            tables = [t for t in all_tables if t not in exclude_tables]
+        
+        self.logger.info(f"Found {len(tables)} tables to migrate: {', '.join(tables)}")
+        return tables
+    
+    def get_table_schema(self, table_name: str) -> Dict[str, Any]:
+        """Extract table schema from CockroachDB"""
+        with self.crdb_conn.cursor() as cursor:
+            # Get column information
+            cursor.execute("""
+                SELECT 
+                    column_name,
+                    data_type,
+                    is_nullable,
+                    column_default,
+                    character_maximum_length,
+                    numeric_precision,
+                    numeric_scale
+                FROM information_schema.columns 
+                WHERE table_schema = 'public' 
+                AND table_name = %s
+                ORDER BY ordinal_position
+            """, (table_name,))
+            columns = cursor.fetchall()
+            
+            # Get primary key information
+            cursor.execute("""
+                SELECT kcu.column_name
+                FROM information_schema.table_constraints tc
+                JOIN information_schema.key_column_usage kcu 
+                    ON tc.constraint_name = kcu.constraint_name
+                WHERE tc.table_schema = 'public'
+                AND tc.table_name = %s
+                AND tc.constraint_type = 'PRIMARY KEY'
+                ORDER BY kcu.ordinal_position
+            """, (table_name,))
+            primary_keys = [row[0] for row in cursor.fetchall()]
+            
+            # Get indexes
+            cursor.execute("""
+                SELECT 
+                    i.relname as index_name,
+                    a.attname as column_name,
+                    ix.indisunique as is_unique
+                FROM pg_class t
+                JOIN pg_index ix ON t.oid = ix.indrelid
+                JOIN pg_class i ON i.oid = ix.indexrelid
+                JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
+                WHERE t.relname = %s
+                AND t.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public')
+                AND NOT ix.indisprimary
+                ORDER BY i.relname, a.attname
+            """, (table_name,))
+            indexes = cursor.fetchall()
+        
+        return {
+            'columns': columns,
+            'primary_keys': primary_keys,
+            'indexes': indexes
+        }
+    
+    def convert_data_type(self, crdb_type: str, char_length: Optional[int] = None, 
+                         precision: Optional[int] = None, scale: Optional[int] = None) -> str:
+        """Convert CockroachDB data types to PostgreSQL equivalents"""
+        type_mapping = {
+            'bigint': 'BIGINT',
+            'boolean': 'BOOLEAN',
+            'character varying': f'VARCHAR({char_length})' if char_length else 'TEXT',
+            'text': 'TEXT',
+            'integer': 'INTEGER',
+            'smallint': 'SMALLINT',
+            'real': 'REAL',
+            'double precision': 'DOUBLE PRECISION',
+            'numeric': f'NUMERIC({precision},{scale})' if precision and scale else 'NUMERIC',
+            'decimal': f'DECIMAL({precision},{scale})' if precision and scale else 'DECIMAL',
+            'timestamp without time zone': 'TIMESTAMP',
+            'timestamp with time zone': 'TIMESTAMPTZ',
+            'date': 'DATE',
+            'time without time zone': 'TIME',
+            'time with time zone': 'TIMETZ',
+            'uuid': 'UUID',
+            'jsonb': 'JSONB',
+            'json': 'JSON',
+            'bytea': 'BYTEA',
+            'inet': 'INET',
+            'interval': 'INTERVAL'
+        }
+        
+        return type_mapping.get(crdb_type.lower(), 'TEXT')
+    
+    def create_table_in_postgresql(self, table_name: str, schema: Dict[str, Any]):
+        """Create table structure in PostgreSQL"""
+        if self.config['migration']['drop_existing']:
+            with self.pg_conn.cursor() as cursor:
+                cursor.execute(f'DROP TABLE IF EXISTS "{table_name}" CASCADE')
+                self.logger.info(f"Dropped existing table {table_name}")
+        
+        # Build CREATE TABLE statement
+        columns_sql = []
+        for col in schema['columns']:
+            col_name, data_type, is_nullable, default, char_length, precision, scale = col
+            pg_type = self.convert_data_type(data_type, char_length, precision, scale)
+            
+            col_sql = f'"{col_name}" {pg_type}'
+            
+            if is_nullable == 'NO':
+                col_sql += ' NOT NULL'
+            
+            if default and not default.startswith('nextval('):
+                # Handle default values, but skip sequences
+                if default.lower() not in ['null', 'now()']:
+                    col_sql += f' DEFAULT {default}'
+                elif default.lower() == 'now()':
+                    col_sql += ' DEFAULT CURRENT_TIMESTAMP'
+            
+            columns_sql.append(col_sql)
+        
+        # Add primary key constraint
+        if schema['primary_keys']:
+            pk_cols = ', '.join(f'"{col}"' for col in schema['primary_keys'])
+            columns_sql.append(f'PRIMARY KEY ({pk_cols})')
+        
+        create_sql = f'''
+            CREATE TABLE "{table_name}" (
+                {',\n    '.join(columns_sql)}
+            )
+        '''
+        
+        with self.pg_conn.cursor() as cursor:
+            cursor.execute(create_sql)
+            self.logger.info(f"{Fore.GREEN}✓ Created table {table_name}{Style.RESET_ALL}")
+    
+    def migrate_table_data(self, table_name: str) -> int:
+        """Migrate data for a single table"""
+        batch_size = self.config['migration']['batch_size']
+        total_rows = 0
+        
+        # Get total row count
+        with self.crdb_conn.cursor() as cursor:
+            cursor.execute(f'SELECT COUNT(*) FROM "{table_name}"')
+            total_count = cursor.fetchone()[0]
+        
+        if total_count == 0:
+            self.logger.info(f"Table {table_name} is empty, skipping data migration")
+            return 0
+        
+        # Get column names
+        with self.crdb_conn.cursor() as cursor:
+            cursor.execute(f'SELECT * FROM "{table_name}" LIMIT 0')
+            columns = [desc[0] for desc in cursor.description]
+        
+        column_list = ', '.join(f'"{col}"' for col in columns)
+        placeholders = ', '.join(['%s'] * len(columns))
+        
+        # Migrate data in batches
+        offset = 0
+        with self.crdb_conn.cursor(name='migration_cursor') as source_cursor:
+            source_cursor.execute(f'SELECT {column_list} FROM "{table_name}"')
+            
+            while True:
+                batch = source_cursor.fetchmany(batch_size)
+                if not batch:
+                    break
+                
+                with self.pg_conn.cursor() as target_cursor:
+                    insert_sql = f'''
+                        INSERT INTO "{table_name}" ({column_list})
+                        VALUES ({placeholders})
+                    '''
+                    psycopg2.extras.execute_batch(target_cursor, insert_sql, batch)
+                
+                total_rows += len(batch)
+                self.logger.info(f"Migrated {total_rows}/{total_count} rows from {table_name}")
+        
+        return total_rows
+    
+    def migrate_single_table(self, table_name: str) -> Tuple[str, int]:
+        """Migrate a single table (schema and data)"""
+        start_time = time.time()
+        
+        try:
+            self.logger.info(f"{Fore.CYAN}Starting migration of table: {table_name}{Style.RESET_ALL}")
+            
+            # Get schema
+            schema = self.get_table_schema(table_name)
+            
+            # Create table structure
+            if self.config['migration']['create_schema']:
+                self.create_table_in_postgresql(table_name, schema)
+            
+            # Migrate data
+            row_count = self.migrate_table_data(table_name)
+            
+            duration = time.time() - start_time
+            self.logger.info(f"{Fore.GREEN}✓ Completed {table_name}: {row_count} rows in {duration:.2f}s{Style.RESET_ALL}")
+            
+            return table_name, row_count
+            
+        except Exception as e:
+            self.logger.error(f"{Fore.RED}✗ Error migrating {table_name}: {e}{Style.RESET_ALL}")
+            return table_name, -1
+    
+    def migrate_all_tables(self):
+        """Migrate all tables using parallel processing"""
+        tables = self.get_table_list()
+        if not tables:
+            self.logger.warning("No tables found to migrate")
+            return
+        
+        parallel_tables = self.config['migration']['parallel_tables']
+        total_rows = 0
+        successful_tables = []
+        failed_tables = []
+        
+        start_time = time.time()
+        
+        with ThreadPoolExecutor(max_workers=parallel_tables) as executor:
+            # Submit all migration tasks
+            future_to_table = {
+                executor.submit(self.migrate_single_table, table): table 
+                for table in tables
+            }
+            
+            # Process completed tasks
+            for future in as_completed(future_to_table):
+                table_name, row_count = future.result()
+                if row_count >= 0:
+                    successful_tables.append(table_name)
+                    total_rows += row_count
+                else:
+                    failed_tables.append(table_name)
+        
+        # Summary
+        duration = time.time() - start_time
+        self.logger.info(f"\n{Fore.CYAN}=== Migration Summary ==={Style.RESET_ALL}")
+        self.logger.info(f"Total duration: {duration:.2f}s")
+        self.logger.info(f"Successful tables: {len(successful_tables)}")
+        self.logger.info(f"Failed tables: {len(failed_tables)}")
+        self.logger.info(f"Total rows migrated: {total_rows:,}")
+        
+        if failed_tables:
+            self.logger.error(f"{Fore.RED}Failed tables: {', '.join(failed_tables)}{Style.RESET_ALL}")
+        
+        if successful_tables:
+            self.logger.info(f"{Fore.GREEN}Successfully migrated: {', '.join(successful_tables)}{Style.RESET_ALL}")
+    
+    def close_connections(self):
+        """Close database connections"""
+        if self.crdb_conn:
+            self.crdb_conn.close()
+        if self.pg_conn:
+            self.pg_conn.close()
+        self.logger.info("Database connections closed")
+    
+    def preview_migration(self):
+        """Preview what would be migrated without executing"""
+        tables = self.get_table_list()
+        if not tables:
+            self.logger.warning("No tables found to migrate")
+            return
+        
+        print(f"\n{Fore.CYAN}=== Migration Preview ==={Style.RESET_ALL}")
+        print(f"Configuration:")
+        print(f"  - Source: {self.config['cockroachdb']['uri']}")
+        print(f"  - Target: {self.config['postgresql']['uri']}")
+        print(f"  - Batch size: {self.config['migration']['batch_size']:,}")
+        print(f"  - Parallel tables: {self.config['migration']['parallel_tables']}")
+        print(f"  - Create schema: {self.config['migration']['create_schema']}")
+        print(f"  - Migrate data: {self.config['migration'].get('migrate_data', True)}")
+        
+        print(f"\nTables to migrate ({len(tables)}):")
+        total_estimated_rows = 0
+        
+        for table_name in tables:
+            with self.crdb_conn.cursor() as cursor:
+                cursor.execute(f'SELECT COUNT(*) FROM "{table_name}"')
+                row_count = cursor.fetchone()[0]
+                total_estimated_rows += row_count
+                
+                schema = self.get_table_schema(table_name)
+                column_count = len(schema['columns'])
+                primary_keys = len(schema['primary_keys'])
+                
+                print(f"  - {Fore.GREEN}{table_name}{Style.RESET_ALL}: {row_count:,} rows, {column_count} columns, {primary_keys} PKs")
+        
+        print(f"\n{Fore.CYAN}Estimated total rows to migrate: {total_estimated_rows:,}{Style.RESET_ALL}")
+        print(f"{Fore.YELLOW}This is a preview only. Use without --dry-run to execute the migration.{Style.RESET_ALL}")
+
+
+def parse_arguments():
+    """Parse command line arguments"""
+    parser = argparse.ArgumentParser(
+        description="Migrate data from CockroachDB to PostgreSQL",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  %(prog)s                           # Use default config.yaml
+  %(prog)s --config my-config.yaml   # Use custom config file
+  %(prog)s --tables users,orders     # Migrate only specific tables
+  %(prog)s --exclude logs,temp       # Exclude specific tables
+  %(prog)s --dry-run                 # Preview migration without executing
+  %(prog)s --schema-only             # Migrate schema only (no data)
+  %(prog)s --data-only               # Migrate data only (no schema creation)
+        """
+    )
+    
+    parser.add_argument(
+        '--config', '-c',
+        default='config.yaml',
+        help='Path to configuration file (default: config.yaml)'
+    )
+    
+    parser.add_argument(
+        '--tables', '-t',
+        help='Comma-separated list of tables to migrate (overrides config)'
+    )
+    
+    parser.add_argument(
+        '--exclude', '-e',
+        help='Comma-separated list of tables to exclude (overrides config)'
+    )
+    
+    parser.add_argument(
+        '--dry-run', '-n',
+        action='store_true',
+        help='Show what would be migrated without executing'
+    )
+    
+    parser.add_argument(
+        '--schema-only', '-s',
+        action='store_true',
+        help='Migrate schema only (no data)'
+    )
+    
+    parser.add_argument(
+        '--data-only', '-d',
+        action='store_true',
+        help='Migrate data only (no schema creation)'
+    )
+    
+    parser.add_argument(
+        '--batch-size', '-b',
+        type=int,
+        help='Number of rows to process per batch (overrides config)'
+    )
+    
+    parser.add_argument(
+        '--parallel', '-p',
+        type=int,
+        help='Number of tables to migrate in parallel (overrides config)'
+    )
+    
+    parser.add_argument(
+        '--verbose', '-v',
+        action='store_true',
+        help='Enable verbose output (DEBUG logging)'
+    )
+    
+    parser.add_argument(
+        '--quiet', '-q',
+        action='store_true',
+        help='Minimal output (ERROR logging only)'
+    )
+    
+    return parser.parse_args()
+
+
+def main():
+    """Main function"""
+    load_dotenv()  # Load environment variables from .env file if present
+    
+    args = parse_arguments()
+    
+    print(f"{Fore.CYAN}CockroachDB to PostgreSQL Migration Tool{Style.RESET_ALL}")
+    print("=" * 50)
+    
+    try:
+        migrator = DatabaseMigrator(args.config)
+        
+        # Override configuration with command line arguments
+        if args.tables:
+            migrator.config['migration']['include_tables'] = [t.strip() for t in args.tables.split(',')]
+            migrator.config['migration']['exclude_tables'] = []
+        
+        if args.exclude:
+            migrator.config['migration']['exclude_tables'] = [t.strip() for t in args.exclude.split(',')]
+        
+        if args.batch_size:
+            migrator.config['migration']['batch_size'] = args.batch_size
+        
+        if args.parallel:
+            migrator.config['migration']['parallel_tables'] = args.parallel
+        
+        if args.verbose:
+            migrator.config['migration']['log_level'] = 'DEBUG'
+            migrator._setup_logging()
+        elif args.quiet:
+            migrator.config['migration']['log_level'] = 'ERROR'
+            migrator._setup_logging()
+        
+        if args.schema_only:
+            migrator.config['migration']['create_schema'] = True
+            migrator.config['migration']['migrate_data'] = False
+        elif args.data_only:
+            migrator.config['migration']['create_schema'] = False
+            migrator.config['migration']['migrate_data'] = True
+        else:
+            migrator.config['migration']['migrate_data'] = True
+        
+        if args.dry_run:
+            print(f"{Fore.YELLOW}DRY RUN MODE - No changes will be made{Style.RESET_ALL}")
+            migrator.dry_run_mode = True
+        
+        migrator.connect_databases()
+        
+        if args.dry_run:
+            migrator.preview_migration()
+        else:
+            migrator.migrate_all_tables()
+            
+    except FileNotFoundError:
+        print(f"{Fore.RED}Error: Configuration file '{args.config}' not found{Style.RESET_ALL}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{Fore.YELLOW}Migration interrupted by user{Style.RESET_ALL}")
+    except Exception as e:
+        print(f"{Fore.RED}Migration failed: {e}{Style.RESET_ALL}")
+        sys.exit(1)
+    finally:
+        if 'migrator' in locals():
+            migrator.close_connections()
+
+
+if __name__ == "__main__":
+    main()
