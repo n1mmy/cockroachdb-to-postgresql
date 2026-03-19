@@ -237,6 +237,37 @@ class DatabaseMigrator:
             cursor.execute(create_sql)
             self.logger.info(f"{Fore.GREEN}✓ Created table {table_name}{Style.RESET_ALL}")
     
+    def create_indexes_in_postgresql(self, table_name: str, schema: Dict[str, Any]):
+        """Create indexes in PostgreSQL"""
+        if not schema['indexes']:
+            return
+        
+        # Group indexes by index name
+        indexes_dict = {}
+        for index_name, column_name, is_unique in schema['indexes']:
+            if index_name not in indexes_dict:
+                indexes_dict[index_name] = {
+                    'columns': [],
+                    'is_unique': is_unique
+                }
+            indexes_dict[index_name]['columns'].append(column_name)
+        
+        with self.pg_conn.cursor() as cursor:
+            for index_name, index_info in indexes_dict.items():
+                columns_str = ', '.join(f'"{col}"' for col in index_info['columns'])
+                unique_str = 'UNIQUE ' if index_info['is_unique'] else ''
+                
+                create_index_sql = f'''
+                    CREATE {unique_str}INDEX "{index_name}" 
+                    ON "{table_name}" ({columns_str})
+                '''
+                
+                try:
+                    cursor.execute(create_index_sql)
+                    self.logger.info(f"✓ Created index {index_name} on {table_name}")
+                except psycopg2.Error as e:
+                    self.logger.warning(f"Failed to create index {index_name} on {table_name}: {e}")
+    
     def migrate_table_data(self, table_name: str) -> int:
         """Migrate data for a single table"""
         batch_size = self.config['migration']['batch_size']
@@ -297,6 +328,11 @@ class DatabaseMigrator:
             
             # Migrate data
             row_count = self.migrate_table_data(table_name)
+            
+            # Create indexes (after data migration for better performance)
+            if (self.config['migration']['create_schema'] and 
+                not self.config['migration'].get('ignore_indexes', False)):
+                self.create_indexes_in_postgresql(table_name, schema)
             
             duration = time.time() - start_time
             self.logger.info(f"{Fore.GREEN}✓ Completed {table_name}: {row_count} rows in {duration:.2f}s{Style.RESET_ALL}")
@@ -374,9 +410,11 @@ class DatabaseMigrator:
         print(f"  - Parallel tables: {self.config['migration']['parallel_tables']}")
         print(f"  - Create schema: {self.config['migration']['create_schema']}")
         print(f"  - Migrate data: {self.config['migration'].get('migrate_data', True)}")
+        print(f"  - Create indexes: {not self.config['migration'].get('ignore_indexes', False)}")
         
         print(f"\nTables to migrate ({len(tables)}):")
         total_estimated_rows = 0
+        total_indexes = 0
         
         for table_name in tables:
             with self.crdb_conn.cursor() as cursor:
@@ -388,9 +426,18 @@ class DatabaseMigrator:
                 column_count = len(schema['columns'])
                 primary_keys = len(schema['primary_keys'])
                 
-                print(f"  - {Fore.GREEN}{table_name}{Style.RESET_ALL}: {row_count:,} rows, {column_count} columns, {primary_keys} PKs")
+                # Count unique indexes
+                unique_indexes = set(idx[0] for idx in schema['indexes'])
+                index_count = len(unique_indexes)
+                total_indexes += index_count
+                
+                print(f"  - {Fore.GREEN}{table_name}{Style.RESET_ALL}: {row_count:,} rows, {column_count} columns, {primary_keys} PKs, {index_count} indexes")
         
         print(f"\n{Fore.CYAN}Estimated total rows to migrate: {total_estimated_rows:,}{Style.RESET_ALL}")
+        if not self.config['migration'].get('ignore_indexes', False):
+            print(f"{Fore.CYAN}Total indexes to create: {total_indexes}{Style.RESET_ALL}")
+        else:
+            print(f"{Fore.YELLOW}Indexes will be ignored (not created){Style.RESET_ALL}")
         print(f"{Fore.YELLOW}This is a preview only. Use without --dry-run to execute the migration.{Style.RESET_ALL}")
 
 
@@ -408,6 +455,7 @@ Examples:
   %(prog)s --dry-run                 # Preview migration without executing
   %(prog)s --schema-only             # Migrate schema only (no data)
   %(prog)s --data-only               # Migrate data only (no schema creation)
+  %(prog)s --ignore-indexes          # Skip creating indexes on target database
         """
     )
     
@@ -469,6 +517,12 @@ Examples:
         help='Minimal output (ERROR logging only)'
     )
     
+    parser.add_argument(
+        '--ignore-indexes', '-i',
+        action='store_true',
+        help='Skip creating indexes on target database'
+    )
+    
     return parser.parse_args()
 
 
@@ -513,6 +567,9 @@ def main():
             migrator.config['migration']['migrate_data'] = True
         else:
             migrator.config['migration']['migrate_data'] = True
+        
+        if args.ignore_indexes:
+            migrator.config['migration']['ignore_indexes'] = True
         
         if args.dry_run:
             print(f"{Fore.YELLOW}DRY RUN MODE - No changes will be made{Style.RESET_ALL}")
