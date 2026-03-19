@@ -302,7 +302,8 @@ class DatabaseMigrator:
         
         # Migrate data in batches
         offset = 0
-        with self.crdb_conn.cursor(name='migration_cursor') as source_cursor:
+        cursor_name = f'migration_cursor_{table_name}_{int(time.time() * 1000000)}'
+        with self.crdb_conn.cursor(name=cursor_name) as source_cursor:
             source_cursor.execute(f'SELECT {column_list} FROM "{table_name}"')
             
             while True:
@@ -397,6 +398,97 @@ class DatabaseMigrator:
         if successful_tables:
             self.logger.info(f"{Fore.GREEN}Successfully migrated: {', '.join(successful_tables)}{Style.RESET_ALL}")
     
+    def drop_all_postgresql(self):
+        """Drop all objects from PostgreSQL database (DESTRUCTIVE OPERATION)"""
+        self.logger.warning(f"{Fore.YELLOW}⚠️  DESTRUCTIVE OPERATION: Dropping all objects from PostgreSQL database{Style.RESET_ALL}")
+        
+        with self.pg_conn.cursor() as cursor:
+            # Close all open cursors in the current session
+            cursor.execute("SELECT name FROM pg_cursors")
+            open_cursors = cursor.fetchall()
+            
+            for (cursor_name,) in open_cursors:
+                try:
+                    cursor.execute(f'CLOSE "{cursor_name}"')
+                    self.logger.info(f"Closed cursor: {cursor_name}")
+                except psycopg2.Error as e:
+                    # Skip cursors that can't be closed (might be auto-managed)
+                    self.logger.debug(f"Could not close cursor {cursor_name}: {e}")
+            
+            if open_cursors:
+                self.logger.info(f"Processed {len(open_cursors)} open cursors")
+            # Drop all tables (CASCADE will drop dependent objects)
+            cursor.execute("""
+                SELECT tablename FROM pg_tables 
+                WHERE schemaname = 'public'
+            """)
+            tables = cursor.fetchall()
+            
+            for (table_name,) in tables:
+                cursor.execute(f'DROP TABLE IF EXISTS "{table_name}" CASCADE')
+                self.logger.info(f"Dropped table: {table_name}")
+            
+            # Drop all sequences
+            cursor.execute("""
+                SELECT sequencename FROM pg_sequences 
+                WHERE schemaname = 'public'
+            """)
+            sequences = cursor.fetchall()
+            
+            for (seq_name,) in sequences:
+                cursor.execute(f'DROP SEQUENCE IF EXISTS "{seq_name}" CASCADE')
+                self.logger.info(f"Dropped sequence: {seq_name}")
+            
+            # Drop all views
+            cursor.execute("""
+                SELECT viewname FROM pg_views 
+                WHERE schemaname = 'public'
+            """)
+            views = cursor.fetchall()
+            
+            for (view_name,) in views:
+                cursor.execute(f'DROP VIEW IF EXISTS "{view_name}" CASCADE')
+                self.logger.info(f"Dropped view: {view_name}")
+            
+            # Drop all functions
+            cursor.execute("""
+                SELECT p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid) as args
+                FROM pg_proc p
+                JOIN pg_namespace n ON p.pronamespace = n.oid
+                WHERE n.nspname = 'public'
+            """)
+            functions = cursor.fetchall()
+            
+            for (func_name, args) in functions:
+                cursor.execute(f'DROP FUNCTION IF EXISTS "{func_name}"({args}) CASCADE')
+                self.logger.info(f"Dropped function: {func_name}({args})")
+            
+            # Drop all types
+            cursor.execute("""
+                SELECT typname FROM pg_type t
+                JOIN pg_namespace n ON t.typnamespace = n.oid
+                WHERE n.nspname = 'public' AND t.typtype = 'c'
+            """)
+            types = cursor.fetchall()
+            
+            for (type_name,) in types:
+                cursor.execute(f'DROP TYPE IF EXISTS "{type_name}" CASCADE')
+                self.logger.info(f"Dropped type: {type_name}")
+                
+            # Drop all domains
+            cursor.execute("""
+                SELECT typname FROM pg_type t
+                JOIN pg_namespace n ON t.typnamespace = n.oid
+                WHERE n.nspname = 'public' AND t.typtype = 'd'
+            """)
+            domains = cursor.fetchall()
+            
+            for (domain_name,) in domains:
+                cursor.execute(f'DROP DOMAIN IF EXISTS "{domain_name}" CASCADE')
+                self.logger.info(f"Dropped domain: {domain_name}")
+        
+        self.logger.info(f"{Fore.GREEN}✓ All objects (including cursors) dropped from PostgreSQL database{Style.RESET_ALL}")
+    
     def close_connections(self):
         """Close database connections"""
         if self.crdb_conn:
@@ -466,6 +558,7 @@ Examples:
   %(prog)s --schema-only             # Migrate schema only (no data)
   %(prog)s --data-only               # Migrate data only (no schema creation)
   %(prog)s --ignore-indexes          # Skip creating indexes on target database
+  %(prog)s --drop-all                # Drop all objects from PostgreSQL before migrating
         """
     )
     
@@ -533,6 +626,12 @@ Examples:
         help='Skip creating indexes on target database'
     )
     
+    parser.add_argument(
+        '--drop-all',
+        action='store_true',
+        help='Drop all objects from PostgreSQL database before migration (DESTRUCTIVE)'
+    )
+    
     return parser.parse_args()
 
 
@@ -590,6 +689,16 @@ def main():
         if args.dry_run:
             migrator.preview_migration()
         else:
+            # Drop all objects from PostgreSQL if requested
+            if args.drop_all:
+                print(f"\n{Fore.RED}⚠️  WARNING: About to drop ALL objects from PostgreSQL database!{Style.RESET_ALL}")
+                confirmation = input(f"{Fore.YELLOW}Type 'DROP ALL' to confirm this destructive operation: {Style.RESET_ALL}")
+                if confirmation == 'DROP ALL':
+                    migrator.drop_all_postgresql()
+                else:
+                    print(f"{Fore.RED}Operation cancelled. Exiting.{Style.RESET_ALL}")
+                    sys.exit(0)
+            
             migrator.migrate_all_tables()
             
     except FileNotFoundError:
