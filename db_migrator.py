@@ -136,12 +136,22 @@ class DatabaseMigrator:
                 FROM information_schema.table_constraints tc
                 JOIN information_schema.key_column_usage kcu 
                     ON tc.constraint_name = kcu.constraint_name
+                    AND tc.table_schema = kcu.table_schema
+                    AND tc.table_name = kcu.table_name
                 WHERE tc.table_schema = 'public'
                 AND tc.table_name = %s
                 AND tc.constraint_type = 'PRIMARY KEY'
                 ORDER BY kcu.ordinal_position
             """, (table_name,))
-            primary_keys = [row[0] for row in cursor.fetchall()]
+            pk_results = cursor.fetchall()
+            # Deduplicate while preserving order
+            primary_keys = []
+            seen = set()
+            for row in pk_results:
+                col_name = row[0]
+                if col_name not in seen:
+                    primary_keys.append(col_name)
+                    seen.add(col_name)
             
             # Get indexes
             cursor.execute("""
