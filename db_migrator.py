@@ -5,6 +5,7 @@ CockroachDB to PostgreSQL Migration Script
 import os
 import sys
 import yaml
+import json
 import logging
 import psycopg2
 import psycopg2.extras
@@ -205,6 +206,20 @@ class DatabaseMigrator:
         
         return type_mapping.get(crdb_type.lower(), 'TEXT')
     
+    def _serialize_row_data(self, row: Tuple) -> Tuple:
+        """Serialize dictionary objects in row data to JSON strings"""
+        processed_row = []
+        for value in row:
+            if isinstance(value, dict):
+                # Serialize dictionary to JSON string
+                processed_row.append(json.dumps(value))
+            elif isinstance(value, list) and value and isinstance(value[0], dict):
+                # Handle list of dictionaries
+                processed_row.append(json.dumps(value))
+            else:
+                processed_row.append(value)
+        return tuple(processed_row)
+    
     def create_table_in_postgresql(self, table_name: str, schema: Dict[str, Any]):
         """Create table structure in PostgreSQL"""
         if self.config['migration']['drop_existing']:
@@ -316,7 +331,9 @@ class DatabaseMigrator:
                         INSERT INTO "{table_name}" ({column_list})
                         VALUES ({placeholders})
                     '''
-                    psycopg2.extras.execute_batch(target_cursor, insert_sql, batch)
+                    # Process batch data to serialize dictionaries to JSON
+                    processed_batch = [self._serialize_row_data(row) for row in batch]
+                    psycopg2.extras.execute_batch(target_cursor, insert_sql, processed_batch)
                 
                 total_rows += len(batch)
                 self.logger.info(f"Migrated {total_rows}/{total_count} rows from {table_name}")
