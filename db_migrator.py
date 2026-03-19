@@ -323,39 +323,91 @@ class DatabaseMigrator:
         
         return total_rows
     
-    def migrate_single_table(self, table_name: str) -> Tuple[str, int]:
-        """Migrate a single table (schema and data)"""
+    def migrate_single_table_schema(self, table_name: str) -> Tuple[str, bool]:
+        """Create schema for a single table (tables and indexes)"""
         start_time = time.time()
         
         try:
-            self.logger.info(f"{Fore.CYAN}Starting migration of table: {table_name}{Style.RESET_ALL}")
+            self.logger.info(f"{Fore.CYAN}Creating schema for table: {table_name}{Style.RESET_ALL}")
             
             # Get schema
             schema = self.get_table_schema(table_name)
             
             # Create table structure
-            if self.config['migration']['create_schema']:
-                self.create_table_in_postgresql(table_name, schema)
+            self.create_table_in_postgresql(table_name, schema)
+            
+            # Create indexes
+            if not self.config['migration'].get('ignore_indexes', False):
+                self.create_indexes_in_postgresql(table_name, schema)
+            
+            duration = time.time() - start_time
+            self.logger.info(f"{Fore.GREEN}✓ Created schema for {table_name} in {duration:.2f}s{Style.RESET_ALL}")
+            
+            return table_name, True
+            
+        except Exception as e:
+            self.logger.error(f"{Fore.RED}✗ Error creating schema for {table_name}: {e}{Style.RESET_ALL}")
+            return table_name, False
+    
+    def migrate_single_table_data(self, table_name: str) -> Tuple[str, int]:
+        """Migrate data for a single table"""
+        start_time = time.time()
+        
+        try:
+            self.logger.info(f"{Fore.CYAN}Migrating data for table: {table_name}{Style.RESET_ALL}")
             
             # Migrate data
             row_count = self.migrate_table_data(table_name)
             
-            # Create indexes (after data migration for better performance)
-            if (self.config['migration']['create_schema'] and 
-                not self.config['migration'].get('ignore_indexes', False)):
-                self.create_indexes_in_postgresql(table_name, schema)
-            
             duration = time.time() - start_time
-            self.logger.info(f"{Fore.GREEN}✓ Completed {table_name}: {row_count} rows in {duration:.2f}s{Style.RESET_ALL}")
+            self.logger.info(f"{Fore.GREEN}✓ Migrated {row_count} rows for {table_name} in {duration:.2f}s{Style.RESET_ALL}")
             
             return table_name, row_count
             
         except Exception as e:
-            self.logger.error(f"{Fore.RED}✗ Error migrating {table_name}: {e}{Style.RESET_ALL}")
+            self.logger.error(f"{Fore.RED}✗ Error migrating data for {table_name}: {e}{Style.RESET_ALL}")
             return table_name, -1
     
+    def migrate_single_table(self, table_name: str, mode: str = 'full') -> Tuple[str, int]:
+        """Migrate a single table (schema and data)"""
+        if mode == 'schema':
+            table_name, success = self.migrate_single_table_schema(table_name)
+            return table_name, 0 if success else -1
+        elif mode == 'data':
+            return self.migrate_single_table_data(table_name)
+        else:
+            # Original full migration mode
+            start_time = time.time()
+            
+            try:
+                self.logger.info(f"{Fore.CYAN}Starting migration of table: {table_name}{Style.RESET_ALL}")
+                
+                # Get schema
+                schema = self.get_table_schema(table_name)
+                
+                # Create table structure
+                if self.config['migration']['create_schema']:
+                    self.create_table_in_postgresql(table_name, schema)
+                
+                # Migrate data
+                row_count = self.migrate_table_data(table_name)
+                
+                # Create indexes (after data migration for better performance)
+                if (self.config['migration']['create_schema'] and 
+                    not self.config['migration'].get('ignore_indexes', False)):
+                    self.create_indexes_in_postgresql(table_name, schema)
+                
+                duration = time.time() - start_time
+                self.logger.info(f"{Fore.GREEN}✓ Completed {table_name}: {row_count} rows in {duration:.2f}s{Style.RESET_ALL}")
+                
+                return table_name, row_count
+                
+            except Exception as e:
+                self.logger.error(f"{Fore.RED}✗ Error migrating {table_name}: {e}{Style.RESET_ALL}")
+                return table_name, -1
+    
     def migrate_all_tables(self):
-        """Migrate all tables using parallel processing"""
+        """Migrate all tables using two-phase approach: schema first, then data"""
         tables = self.get_table_list()
         if not tables:
             self.logger.warning("No tables found to migrate")
@@ -363,40 +415,97 @@ class DatabaseMigrator:
         
         parallel_tables = self.config['migration']['parallel_tables']
         total_rows = 0
-        successful_tables = []
-        failed_tables = []
+        successful_schema_tables = []
+        failed_schema_tables = []
+        successful_data_tables = []
+        failed_data_tables = []
         
         start_time = time.time()
         
-        with ThreadPoolExecutor(max_workers=parallel_tables) as executor:
-            # Submit all migration tasks
-            future_to_table = {
-                executor.submit(self.migrate_single_table, table): table 
-                for table in tables
-            }
+        # Check what operations to perform
+        create_schema = self.config['migration'].get('create_schema', True)
+        migrate_data = self.config['migration'].get('migrate_data', True)
+        
+        # Phase 1: Create all schemas first
+        if create_schema:
+            self.logger.info(f"\n{Fore.CYAN}=== Phase 1: Creating Schema for All Tables ==={Style.RESET_ALL}")
+            schema_start_time = time.time()
             
-            # Process completed tasks
-            for future in as_completed(future_to_table):
-                table_name, row_count = future.result()
-                if row_count >= 0:
-                    successful_tables.append(table_name)
-                    total_rows += row_count
-                else:
-                    failed_tables.append(table_name)
+            with ThreadPoolExecutor(max_workers=parallel_tables) as executor:
+                # Submit all schema creation tasks
+                future_to_table = {
+                    executor.submit(self.migrate_single_table_schema, table): table 
+                    for table in tables
+                }
+                
+                # Process completed schema tasks
+                for future in as_completed(future_to_table):
+                    table_name, success = future.result()
+                    if success:
+                        successful_schema_tables.append(table_name)
+                    else:
+                        failed_schema_tables.append(table_name)
+            
+            schema_duration = time.time() - schema_start_time
+            self.logger.info(f"{Fore.GREEN}Phase 1 completed in {schema_duration:.2f}s - {len(successful_schema_tables)}/{len(tables)} schemas created successfully{Style.RESET_ALL}")
+            
+            if failed_schema_tables:
+                self.logger.error(f"{Fore.RED}Schema creation failed for: {', '.join(failed_schema_tables)}{Style.RESET_ALL}")
+                # Only migrate data for tables with successful schema creation
+                tables_for_data = successful_schema_tables
+            else:
+                tables_for_data = tables
+        else:
+            tables_for_data = tables
         
-        # Summary
+        # Phase 2: Migrate data for all tables
+        if migrate_data and tables_for_data:
+            self.logger.info(f"\n{Fore.CYAN}=== Phase 2: Migrating Data for All Tables ==={Style.RESET_ALL}")
+            data_start_time = time.time()
+            
+            with ThreadPoolExecutor(max_workers=parallel_tables) as executor:
+                # Submit all data migration tasks
+                future_to_table = {
+                    executor.submit(self.migrate_single_table_data, table): table 
+                    for table in tables_for_data
+                }
+                
+                # Process completed data migration tasks
+                for future in as_completed(future_to_table):
+                    table_name, row_count = future.result()
+                    if row_count >= 0:
+                        successful_data_tables.append(table_name)
+                        total_rows += row_count
+                    else:
+                        failed_data_tables.append(table_name)
+            
+            data_duration = time.time() - data_start_time
+            self.logger.info(f"{Fore.GREEN}Phase 2 completed in {data_duration:.2f}s - {len(successful_data_tables)}/{len(tables_for_data)} tables migrated successfully{Style.RESET_ALL}")
+            
+            if failed_data_tables:
+                self.logger.error(f"{Fore.RED}Data migration failed for: {', '.join(failed_data_tables)}{Style.RESET_ALL}")
+        
+        # Final Summary
         duration = time.time() - start_time
-        self.logger.info(f"\n{Fore.CYAN}=== Migration Summary ==={Style.RESET_ALL}")
+        self.logger.info(f"\n{Fore.CYAN}=== Final Migration Summary ==={Style.RESET_ALL}")
         self.logger.info(f"Total duration: {duration:.2f}s")
-        self.logger.info(f"Successful tables: {len(successful_tables)}")
-        self.logger.info(f"Failed tables: {len(failed_tables)}")
-        self.logger.info(f"Total rows migrated: {total_rows:,}")
         
-        if failed_tables:
-            self.logger.error(f"{Fore.RED}Failed tables: {', '.join(failed_tables)}{Style.RESET_ALL}")
+        if create_schema:
+            self.logger.info(f"Schema creation: {len(successful_schema_tables)} successful, {len(failed_schema_tables)} failed")
         
-        if successful_tables:
-            self.logger.info(f"{Fore.GREEN}Successfully migrated: {', '.join(successful_tables)}{Style.RESET_ALL}")
+        if migrate_data:
+            self.logger.info(f"Data migration: {len(successful_data_tables)} successful, {len(failed_data_tables)} failed")
+            self.logger.info(f"Total rows migrated: {total_rows:,}")
+        
+        # Determine overall success
+        all_failed_tables = set(failed_schema_tables + failed_data_tables)
+        all_successful_tables = [t for t in tables if t not in all_failed_tables]
+        
+        if all_failed_tables:
+            self.logger.error(f"{Fore.RED}Overall failed tables: {', '.join(sorted(all_failed_tables))}{Style.RESET_ALL}")
+        
+        if all_successful_tables:
+            self.logger.info(f"{Fore.GREEN}Overall successful tables: {', '.join(sorted(all_successful_tables))}{Style.RESET_ALL}")
     
     def drop_all_postgresql(self):
         """Drop all objects from PostgreSQL database (DESTRUCTIVE OPERATION)"""
@@ -675,6 +784,7 @@ def main():
             migrator.config['migration']['create_schema'] = False
             migrator.config['migration']['migrate_data'] = True
         else:
+            migrator.config['migration']['create_schema'] = True
             migrator.config['migration']['migrate_data'] = True
         
         if args.ignore_indexes:
